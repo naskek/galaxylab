@@ -1,0 +1,476 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <title>GalaxyLab · Work N-body</title>
+  <style>
+    html,body{margin:0;overflow:hidden;background:#000;}
+    canvas{position:absolute;inset:0;display:block;}
+    .ui{
+      position:fixed;top:12px;left:12px;z-index:10;
+      background:rgba(10,12,20,0.65);backdrop-filter:blur(6px);
+      color:#9cc4ff;font:12px "Segoe UI",system-ui,sans-serif;
+      padding:8px 10px;border:1px solid rgba(120,160,255,0.3);border-radius:6px;
+    }
+    .ui label{display:flex;gap:8px;align-items:center;}
+    .ui input{width:140px;}
+  </style>
+  <script type="importmap">
+    {
+      "imports": {
+        "three": "https://unpkg.com/three@0.159.0/build/three.module.js",
+        "three/addons/": "https://unpkg.com/three@0.159.0/examples/jsm/"
+      }
+    }
+  </script>
+</head>
+<body>
+  <canvas id="view"></canvas>
+  <div class="ui">
+    <label>
+      speed
+      <input id="speed" type="range" min="0" max="3" step="0.01" value="1">
+      <span id="speedValue">1.00x</span>
+    </label>
+  </div>
+  <script type="module">
+    import * as THREE from 'three';
+    import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+
+// PHYSICS_BEGIN
+const CONFIG = Object.freeze({G:0.0006, starSoftening:6, coreSoftening:14,
+  coreCoreSoftening:20, theta:0.5, leafSize:8, dt:0.2, timeScale:2, seed:693840, armCount:26000});
+function seeded(seed) { return () => { seed|=0; seed=seed+0x6D2B79F5|0; let t=Math.imul(seed^seed>>>15,1|seed); t=t+Math.imul(t^t>>>7,61|t)^t; return ((t^t>>>14)>>>0)/4294967296; }; }
+class Gravity {
+  constructor(n, config={}) {
+    this.c={...CONFIG,...config}; this.n=n; this.p=new Float64Array(3*n);
+    this.v=new Float64Array(3*n); this.a=new Float64Array(3*n); this.m=new Float64Array(n);
+    this.core=new Uint8Array(n); this.time=0; this.ready=false; this.potential=0;
+  }
+  // An adaptive XZ quadtree retains all three COM coordinates and a 3D bounding radius.
+  // Mutual cell-cell interactions apply equal/opposite forces; acceleration is propagated
+  // to descendants. Near leaves use exact pairs. No global momentum correction is used.
+  forces() {
+    const {p,m,a,n,core,c}=this; a.fill(0); this.potential=0;
+    const ids=[]; const cores=[];
+    for(let i=0;i<n;i++) (core[i]?cores:ids).push(i);
+    const build=(list,depth=0)=>{
+      let mass=0,x=0,y=0,z=0;
+      for(const i of list){const k=3*i;mass+=m[i];x+=m[i]*p[k];y+=m[i]*p[k+1];z+=m[i]*p[k+2];}
+      x/=mass;y/=mass;z/=mass;
+      let radius=0,minX=Infinity,maxX=-Infinity,minZ=Infinity,maxZ=-Infinity;
+      for(const i of list){const k=3*i; radius=Math.max(radius,Math.hypot(p[k]-x,p[k+1]-y,p[k+2]-z));
+        minX=Math.min(minX,p[k]);maxX=Math.max(maxX,p[k]);minZ=Math.min(minZ,p[k+2]);maxZ=Math.max(maxZ,p[k+2]);}
+      const node={mass,x,y,z,radius,ax:0,ay:0,az:0,children:null,ids:null};
+      if(list.length<=c.leafSize||depth>=32||Math.max(maxX-minX,maxZ-minZ)<1e-10) node.ids=list;
+      else {
+        const mx=(minX+maxX)/2,mz=(minZ+maxZ)/2,bins=[[],[],[],[]];
+        for(const i of list) bins[(p[3*i]>=mx?1:0)+(p[3*i+2]>=mz?2:0)].push(i);
+        node.children=bins.filter(b=>b.length).map(b=>build(b,depth+1));
+      }
+      return node;
+    };
+    const pair=(i,j,eps)=>{
+      const ki=i*3,kj=j*3,dx=p[kj]-p[ki],dy=p[kj+1]-p[ki+1],dz=p[kj+2]-p[ki+2];
+      const inv=1/Math.sqrt(dx*dx+dy*dy+dz*dz+eps*eps), f=c.G*inv*inv*inv;
+      a[ki]+=dx*f*m[j];a[ki+1]+=dy*f*m[j];a[ki+2]+=dz*f*m[j];
+      a[kj]-=dx*f*m[i];a[kj+1]-=dy*f*m[i];a[kj+2]-=dz*f*m[i];
+      this.potential-=c.G*m[i]*m[j]*inv;
+    };
+    const mutual=(u,w)=>{
+      if(u===w){
+        if(u.ids){for(let q=0;q<u.ids.length;q++)for(let r=q+1;r<u.ids.length;r++)pair(u.ids[q],u.ids[r],c.starSoftening);}
+        else for(let q=0;q<u.children.length;q++)for(let r=q;r<u.children.length;r++)mutual(u.children[q],u.children[r]);
+        return;
+      }
+      const dx=w.x-u.x,dy=w.y-u.y,dz=w.z-u.z,d2=dx*dx+dy*dy+dz*dz;
+      // The sum of enclosing radii prevents accepting intersecting volumes or self mass.
+      if((u.radius+w.radius)**2<c.theta*c.theta*d2){
+        const inv=1/Math.sqrt(d2+c.starSoftening**2),f=c.G*inv**3;
+        u.ax+=dx*f*w.mass;u.ay+=dy*f*w.mass;u.az+=dz*f*w.mass;
+        w.ax-=dx*f*u.mass;w.ay-=dy*f*u.mass;w.az-=dz*f*u.mass;
+        this.potential-=c.G*u.mass*w.mass*inv;
+      } else if(u.ids&&w.ids){for(const i of u.ids)for(const j of w.ids)pair(i,j,c.starSoftening);}
+      else if(!u.ids&&(w.ids||u.radius>=w.radius))for(const child of u.children)mutual(child,w);
+      else for(const child of w.children)mutual(u,child);
+    };
+    const descend=(u,ax=0,ay=0,az=0)=>{
+      ax+=u.ax;ay+=u.ay;az+=u.az;
+      if(u.ids)for(const i of u.ids){a[3*i]+=ax;a[3*i+1]+=ay;a[3*i+2]+=az;}
+      else for(const child of u.children)descend(child,ax,ay,az);
+    };
+    if(ids.length){const tree=build(ids);mutual(tree,tree);descend(tree);}
+    // Bulges are exact against EVERY disk particle, with the same reciprocal pair kernel.
+    for(let q=0;q<cores.length;q++){
+      for(const j of ids)pair(cores[q],j,c.coreSoftening);
+      for(let r=q+1;r<cores.length;r++)pair(cores[q],cores[r],c.coreCoreSoftening);
+    }
+    this.ready=true;
+  }
+  // Fixed kick-drift-kick leapfrog. Slider changes accumulated time, never this step size.
+  step(dt=this.c.dt) {
+    if(!this.ready)this.forces();
+    for(let k=0;k<this.p.length;k++){this.v[k]+=0.5*dt*this.a[k];this.p[k]+=dt*this.v[k];}
+    this.forces();
+    for(let k=0;k<this.v.length;k++)this.v[k]+=0.5*dt*this.a[k];
+    this.time+=dt;
+  }
+  diagnostics(exact=false) {
+    let kinetic=0,mass=0; const momentum=[0,0,0],angular=[0,0,0],com=[0,0,0];
+    for(let i=0;i<this.n;i++){
+      const k=3*i,m=this.m[i],p=this.p,v=this.v;mass+=m;
+      kinetic+=0.5*m*(v[k]**2+v[k+1]**2+v[k+2]**2);
+      for(let d=0;d<3;d++){momentum[d]+=m*v[k+d];com[d]+=m*p[k+d];}
+      angular[0]+=m*(p[k+1]*v[k+2]-p[k+2]*v[k+1]);
+      angular[1]+=m*(p[k+2]*v[k]-p[k]*v[k+2]);
+      angular[2]+=m*(p[k]*v[k+1]-p[k+1]*v[k]);
+    }
+    let potential=this.potential;
+    if(exact){potential=0;for(let i=0;i<this.n;i++)for(let j=i+1;j<this.n;j++){
+      const k=3*i,l=3*j,eps=this.core[i]&&this.core[j]?this.c.coreCoreSoftening:this.core[i]||this.core[j]?this.c.coreSoftening:this.c.starSoftening;
+      potential-=this.c.G*this.m[i]*this.m[j]/Math.sqrt((this.p[k]-this.p[l])**2+(this.p[k+1]-this.p[l+1])**2+(this.p[k+2]-this.p[l+2])**2+eps**2);
+    }}
+    return {time:this.time,kinetic,potential,energy:kinetic+potential,momentum,angular,com:com.map(x=>x/mass),mass};
+  }
+}
+// Spiral appearance follows the archived radial/color distribution. Every arm point is massive.
+// Core sprites, dust sheets, far stars and flare are explicitly decorative, not extra masses.
+function makeInitial(count=CONFIG.armCount,seed=CONFIG.seed,config={},isolated=false){
+  const c={...CONFIG,...config},random=seeded(seed),ng=isolated?1:2,sim=new Gravity(ng*(count+1),c);
+  for(let g=0;g<ng;g++){
+    const scale=g?1.3:1,coreMass=1.6e6*scale*scale,local=new Gravity(count+1,c);
+    local.core[0]=1;local.m[0]=coreMass;let diskMass=0;
+    for(let j=1;j<=count;j++){
+      const k=3*j,r=random()**0.52*190*scale+8*scale,angle=r*.03+(j%4)*Math.PI/2+(random()-.5)*.8,spread=(14+random()*32)*scale;
+      local.p[k]=Math.cos(angle)*r+(random()-.5)*spread;
+      local.p[k+2]=Math.sin(angle)*r+(random()-.5)*spread;
+      local.p[k+1]=(random()-.5)*(18*(1-.75*Math.min(1,r/(220*scale)))+6)*scale;
+      local.m[j]=.7+random()*1.4;diskMass+=local.m[j];
+    }
+    const center=[0,0,0];
+    for(let j=1;j<=count;j++){local.m[j]*=.5*coreMass/diskMass;for(let d=0;d<3;d++)center[d]+=local.m[j]*local.p[3*j+d]/(.5*coreMass);}
+    for(let j=1;j<=count;j++)for(let d=0;d<3;d++)local.p[3*j+d]-=center[d];
+    local.forces();
+    // Initialize circular speeds from the isolated model's actual softened radial field.
+    for(let j=1;j<=count;j++){
+      const k=3*j,x=local.p[k],z=local.p[k+2],r=Math.hypot(x,z);
+      const speed=Math.sqrt(Math.max(0,-(local.a[k]*x+local.a[k+2]*z)))*(0.98+.04*random());
+      local.v[k]=-z/Math.max(r,1e-9)*speed;local.v[k+2]=x/Math.max(r,1e-9)*speed;
+      local.v[k+1]=(random()-.5)*.12*speed;
+    }
+    const dv=local.diagnostics().momentum.map(x=>x/(1.5*coreMass));
+    const offset=g*(count+1),tilt=g?.30:0,cos=Math.cos(tilt),sin=Math.sin(tilt);
+    // Relative orbit is initially bound; both disks and their bulges share the same boost.
+    const hostX=isolated?0:(g?245:-414.05),hostZ=isolated?0:(g?35:-59.15);
+    const hostVX=isolated?0:(g?-2.2:3.718),hostVZ=isolated?0:(g?.65:-1.0985);
+    for(let j=0;j<=count;j++){
+      const i=offset+j,k=3*j,l=3*i;sim.m[i]=local.m[j];sim.core[i]=local.core[j];
+      sim.p[l]=local.p[k]+hostX;sim.p[l+1]=local.p[k+1]*cos-local.p[k+2]*sin;sim.p[l+2]=local.p[k+1]*sin+local.p[k+2]*cos+hostZ;
+      sim.v[l]=local.v[k]-dv[0]+hostVX;
+      sim.v[l+1]=(local.v[k+1]-dv[1])*cos-(local.v[k+2]-dv[2])*sin;
+      sim.v[l+2]=(local.v[k+1]-dv[1])*sin+(local.v[k+2]-dv[2])*cos+hostVZ;
+    }
+  }
+  // One initial inertial COM frame, not a per-frame recentering or force correction.
+  const d=sim.diagnostics();
+  for(let i=0;i<sim.n;i++)for(let j=0;j<3;j++){sim.p[3*i+j]-=d.com[j];sim.v[3*i+j]-=d.momentum[j]/d.mass;}
+  sim.forces();return sim;
+}
+// PHYSICS_END
+
+    const random=seeded(CONFIG.seed+1);
+    const canvas=document.getElementById('view');
+    const renderer=new THREE.WebGLRenderer({canvas,antialias:true});
+    renderer.setPixelRatio(devicePixelRatio);
+    const scene=new THREE.Scene();
+    const camera=new THREE.PerspectiveCamera(55,innerWidth/innerHeight,0.1,6000);
+    camera.position.set(0,550,850);
+    const controls=new OrbitControls(camera,renderer.domElement);
+    controls.enableDamping=true;controls.dampingFactor=0.04;
+    controls.autoRotate=true;
+    const baseAutoRotate=0.2;
+    controls.autoRotateSpeed=baseAutoRotate;
+
+    function resize(){
+      renderer.setSize(innerWidth,innerHeight);
+      camera.aspect=innerWidth/innerHeight;
+      camera.updateProjectionMatrix();
+    }
+    addEventListener('resize',resize);resize();
+
+    function makeSprite(size=64,colorStops=[['rgba(255,255,255,1)',0],['rgba(255,255,255,.1)',1]]){
+      const cn=document.createElement('canvas');cn.width=cn.height=size;
+      const ctx=cn.getContext('2d');
+      const g=ctx.createRadialGradient(size/2,size/2,0,size/2,size/2,size/2);
+      colorStops.forEach(([c,s])=>g.addColorStop(s,c));
+      ctx.fillStyle=g;ctx.fillRect(0,0,size,size);
+      const tex=new THREE.CanvasTexture(cn);tex.minFilter=THREE.LinearMipMapLinearFilter;tex.magFilter=THREE.LinearFilter;
+      return tex;
+    }
+
+    function createGalaxy({scale=1,colorShift=0}={}){
+      const clamp01=v=>Math.min(1,Math.max(0,v));
+      const group=new THREE.Group();
+
+      // Core bulge and bright dust
+      const coreGeo=new THREE.BufferGeometry();
+      const coreCount=8000;
+      const corePos=new Float32Array(coreCount*3);
+      const coreCol=new Float32Array(coreCount*3);
+      const coreRadius=34*scale;
+      for(let i=0;i<coreCount;i++){
+        const r=Math.pow(random(),0.45)*coreRadius;
+        const a=random()*Math.PI*2;
+        const z=(random()-.5)*8*scale;
+        corePos[i*3]=Math.cos(a)*r;
+        corePos[i*3+1]=z;
+        corePos[i*3+2]=Math.sin(a)*r;
+        const t=random();
+        const fade=1-Math.pow(Math.min(1,r/coreRadius),2.4);
+        const intensity=0.35+0.75*fade;
+        const bias=1+colorShift*0.25;
+        coreCol[i*3]=clamp01(intensity*bias);
+        coreCol[i*3+1]=clamp01(intensity*(0.9+0.1*t));
+        coreCol[i*3+2]=clamp01(intensity*(0.7+0.25*t - colorShift*0.2));
+      }
+      coreGeo.setAttribute('position',new THREE.BufferAttribute(corePos,3));
+      coreGeo.setAttribute('color',new THREE.BufferAttribute(coreCol,3));
+      const coreMat=new THREE.PointsMaterial({
+        size:2*scale,
+        map:makeSprite(64,[['rgba(255,255,255,1)',0],['rgba(255,255,255,0)',1]]),
+        transparent:true,depthWrite:false,vertexColors:true,blending:THREE.AdditiveBlending
+      });
+      const core=new THREE.Points(coreGeo,coreMat);
+      group.add(core);
+      const coreGlow=new THREE.Sprite(new THREE.SpriteMaterial({
+        map:makeSprite(512,[
+          ['rgba(255,255,255,1)',0],
+          ['rgba(255,230,200,0.45)',0.1],
+          ['rgba(80,120,200,0)',1]
+        ]),
+        transparent:true,depthWrite:false,blending:THREE.AdditiveBlending
+      }));
+      coreGlow.scale.set(260*scale,260*scale,1);
+      group.add(coreGlow);
+      const coreHotspot=new THREE.Sprite(new THREE.SpriteMaterial({
+        map:makeSprite(256,[
+          ['rgba(255,255,255,1)',0],
+          ['rgba(255,210,180,0.6)',0.18],
+          ['rgba(255,255,255,0)',1]
+        ]),
+        transparent:true,depthWrite:false,blending:THREE.AdditiveBlending
+      }));
+      coreHotspot.scale.set(42*scale,42*scale,1);
+      group.add(coreHotspot);
+
+      // Spiral arms
+      const armGeo=new THREE.BufferGeometry();
+      const armCount=Number(new URLSearchParams(location.search).get('count'))||CONFIG.armCount;
+      const armPos=new Float32Array(armCount*3);
+      const armCol=new Float32Array(armCount*3);
+      const armMass=new Float32Array(armCount);
+      for(let i=0;i<armCount;i++){
+        const branch=i%4;
+        const r=Math.pow(random(),0.52)*190*scale+8*scale;
+        const angle=r*0.03+branch*Math.PI/2+(random()-.5)*0.8;
+        const spread=(14+random()*32)*scale;
+        const x=Math.cos(angle)*r + (random()-.5)*spread;
+        const z=Math.sin(angle)*r + (random()-.5)*spread;
+        const fall=Math.min(1,r/(220*scale));
+        const thickness=(18*(1-0.75*fall)+6)*scale;
+        const y=(random()-.5)*thickness;
+        armPos[i*3]=x;
+        armPos[i*3+1]=y;
+        armPos[i*3+2]=z;
+        const t=random();
+        armMass[i]=0.7+random()*1.4;
+        armCol[i*3]=clamp01(0.45+0.55*t + colorShift*0.4);
+        armCol[i*3+1]=clamp01(0.5+0.45*(1-t) + colorShift*0.15);
+        armCol[i*3+2]=clamp01(0.9+0.12*t - colorShift*0.5);
+      }
+      armGeo.setAttribute('position',new THREE.BufferAttribute(armPos,3));
+      armGeo.setAttribute('color',new THREE.BufferAttribute(armCol,3));
+      const armMat=new THREE.PointsMaterial({
+        size:2.3*scale,
+        map:makeSprite(64,[['rgba(255,255,255,0.95)',0],['rgba(255,255,255,0)',1]]),
+        transparent:true,vertexColors:true,depthWrite:false,blending:THREE.AdditiveBlending
+      });
+      const arms=new THREE.Points(armGeo,armMat);
+      group.add(arms);
+
+      // Dust / nebula sheet (billboard)
+      const nebulaGeo=new THREE.PlaneGeometry(520*scale,520*scale);
+      const nebulaMat=new THREE.MeshBasicMaterial({
+        map:makeSprite(512,[
+          ['rgba(40,70,140,0.24)',0],
+          ['rgba(60,90,180,0.18)',0.35],
+          ['rgba(20,30,60,0)',1]
+        ]),
+        transparent:true,depthWrite:false,blending:THREE.AdditiveBlending,side:THREE.DoubleSide
+      });
+      const nebulaMesh=new THREE.Mesh(nebulaGeo,nebulaMat);
+      nebulaMesh.rotation.x=-Math.PI/2;
+      group.add(nebulaMesh);
+      // extra haze layer
+      const hazeGeo=new THREE.PlaneGeometry(640*scale,640*scale);
+      const hazeMat=new THREE.MeshBasicMaterial({
+        map:makeSprite(512,[
+          ['rgba(10,20,40,0.15)',0],
+          ['rgba(20,30,60,0.1)',0.4],
+          ['rgba(10,10,20,0)',1]
+        ]),
+        transparent:true,depthWrite:false,blending:THREE.AdditiveBlending,side:THREE.DoubleSide
+      });
+      const haze=new THREE.Mesh(hazeGeo,hazeMat);
+      haze.rotation.x=-Math.PI/2;
+      haze.position.y=-0.5*scale;
+      group.add(haze);
+
+      group.userData.rotParts={arms,core,nebulaMesh};
+      group.userData.nebulaAngle=0;
+      return group;
+    }
+
+    const galaxyA=createGalaxy({scale:1,colorShift:0});
+    const galaxyB=createGalaxy({scale:1.3,colorShift:-0.05});
+    scene.add(galaxyA);
+    scene.add(galaxyB);
+
+    // Farfield stars
+    const farGeo=new THREE.BufferGeometry();
+    const farCount=6000;
+    const farPos=new Float32Array(farCount*3);
+    for(let i=0;i<farCount;i++){
+      const r=500+random()*800;
+      const phi=Math.acos(2*random()-1);
+      const theta=random()*Math.PI*2;
+      farPos[i*3]=r*Math.sin(phi)*Math.cos(theta);
+      farPos[i*3+1]=r*Math.cos(phi);
+      farPos[i*3+2]=r*Math.sin(phi)*Math.sin(theta);
+    }
+    farGeo.setAttribute('position',new THREE.BufferAttribute(farPos,3));
+    const farMat=new THREE.PointsMaterial({size:2.2,map:makeSprite(32,[
+      ['rgba(255,255,255,1)',0],
+      ['rgba(200,220,255,0.6)',0.4],
+      ['rgba(255,255,255,0)',1]
+    ]),transparent:true,depthWrite:false,opacity:0.6,blending:THREE.AdditiveBlending});
+    const farStars=new THREE.Points(farGeo,farMat);
+    scene.add(farStars);
+
+    // Gentle color grading via fog
+    scene.fog=new THREE.FogExp2(0x02030a,0.0003);
+
+    const blastCount=4200;
+    const blastGeo=new THREE.BufferGeometry();
+    const blastPos=new Float32Array(blastCount*3);
+    const blastCol=new Float32Array(blastCount*3);
+    const blastVel=new Float32Array(blastCount*3);
+    blastGeo.setAttribute('position',new THREE.BufferAttribute(blastPos,3));
+    blastGeo.setAttribute('color',new THREE.BufferAttribute(blastCol,3));
+    const blastMat=new THREE.PointsMaterial({
+      size:10,
+      map:makeSprite(96,[['rgba(255,255,255,1)',0],['rgba(255,160,80,0)',1]]),
+      transparent:true,depthWrite:false,vertexColors:true,blending:THREE.AdditiveBlending,opacity:0
+    });
+    const blastPoints=new THREE.Points(blastGeo,blastMat);
+
+    const sim=makeInitial(Number(new URLSearchParams(location.search).get('count'))||CONFIG.armCount);
+    const count=(sim.n-2)/2,groups=[galaxyA,galaxyB];
+    const speedInput=document.getElementById('speed'),speedValue=document.getElementById('speedValue');
+    let speedFactor=1,accumulator=0,last=0,flared=false;
+    const frames=[],steps=[],focus=new THREE.Vector3(),tmpAxis=new THREE.Vector3();
+    const status=document.createElement('div');status.style.cssText='margin-top:7px;line-height:1.6;max-width:330px';
+    document.querySelector('.ui').append(status);
+    const initial=sim.diagnostics(),pScale=Math.sqrt(2*initial.mass*initial.kinetic);
+    function updateBuffers(){
+      for(let g=0;g<2;g++){
+        const start=g*(count+1),k=3*start,group=groups[g];
+        group.position.set(sim.p[k],sim.p[k+1],sim.p[k+2]);
+        const data=group.userData,attr=data.rotParts.arms.geometry.attributes.position;
+        for(let j=0;j<count;j++)for(let d=0;d<3;d++){
+          const l=3*(start+j+1)+d;
+          // Rendering subtracts the core ONCE; simulation coordinates always remain inertial.
+          attr.array[3*j+d]=sim.p[l]-sim.p[k+d];
+        }
+        attr.needsUpdate=true;data.rotParts.arms.frustumCulled=false;
+      }
+    }
+    function stepPhysics(){sim.step(CONFIG.dt);}
+    speedInput.addEventListener('input',()=>{
+      speedFactor=Number(speedInput.value);speedValue.textContent=speedFactor.toFixed(2)+'x';
+      controls.autoRotateSpeed=baseAutoRotate*speedFactor;
+    });
+    document.addEventListener('visibilitychange',()=>{last=0;accumulator=0;});
+    window.GalaxyLab={sim,Gravity,makeInitial,CONFIG,stepPhysics,updateBuffers,frames,steps,
+      benchmark(){const sorted=frames.slice(-600).sort((a,b)=>a-b),ss=steps.slice(-600).sort((a,b)=>a-b);
+        return {particles:sim.n,frames:sorted.length,medianFrameMs:sorted[Math.floor(sorted.length*.5)],
+          p95FrameMs:sorted[Math.floor(sorted.length*.95)],fps:1000/(sorted.reduce((a,b)=>a+b,0)/sorted.length),
+          medianStepMs:ss[Math.floor(ss.length*.5)],time:sim.time,diagnostics:sim.diagnostics(),
+          viewport:[innerWidth,innerHeight],dpr:devicePixelRatio,userAgent:navigator.userAgent,
+          renderer:renderer.getContext().getParameter(renderer.getContext().RENDERER)};
+      }};
+    function animate(t){
+      const real=last?Math.min((t-last)/1000,.1):0;last=t;
+      if(real>0){frames.push(real*1000);if(frames.length>3000)frames.shift();}
+      accumulator+=real*speedFactor*CONFIG.timeScale;
+      let done=0;
+      // Bounded catch-up keeps the browser interactive under overload. Never increase dt.
+      while(accumulator>=CONFIG.dt&&done<4){
+        const begin=performance.now();stepPhysics();steps.push(performance.now()-begin);
+        if(steps.length>3000)steps.shift();accumulator-=CONFIG.dt;done++;
+      }
+      if(done===4)accumulator=Math.min(accumulator,CONFIG.dt);
+      updateBuffers();
+      for(const group of groups){
+        group.userData.rotParts.core.rotation.y+=real*speedFactor*.06;
+        group.userData.rotParts.nebulaMesh.rotation.z+=real*speedFactor*.05;
+      }
+      const coreDistance=groups[0].position.distanceTo(groups[1].position);
+      if(!flared&&coreDistance<90){
+        flared=true;focus.copy(groups[0].position).add(groups[1].position).multiplyScalar(.5);
+        tmpAxis.subVectors(groups[1].position,groups[0].position).normalize();primeBlast(focus,tmpAxis);
+      }
+      if(blastMat.opacity>0){
+        const dt=real*speedFactor;
+        for(let k=0;k<blastPos.length;k++)blastPos[k]+=blastVel[k]*dt;
+        blastGeo.attributes.position.needsUpdate=true;blastMat.opacity=Math.max(0,blastMat.opacity-dt*.3);
+      }
+      focus.copy(groups[0].position).add(groups[1].position).multiplyScalar(.5);
+      controls.target.lerp(focus,1-Math.exp(-real*2));
+      if(frames.length%15===0){
+        const d=sim.diagnostics(),b=window.GalaxyLab.benchmark();
+        status.textContent=sim.n.toLocaleString()+' masses · t '+sim.time.toFixed(1)+' · '+(b.fps||0).toFixed(0)+' FPS\\n'+
+          'ΔE tree '+((d.energy-initial.energy)/Math.abs(initial.energy)*100).toFixed(3)+'% · |ΔP|/Pscale '+
+          (Math.hypot(...d.momentum.map((x,i)=>x-initial.momentum[i]))/pScale).toExponential(1)+' · core gap '+coreDistance.toFixed(0);
+        status.style.whiteSpace='pre-line';
+      }
+      controls.update(real);renderer.render(scene,camera);requestAnimationFrame(animate);
+    }
+    updateBuffers();requestAnimationFrame(animate);
+
+    function primeBlast(origin,axis){
+      for(let i=0;i<blastCount;i++){
+        const jitter=new THREE.Vector3(random()-0.5,random()-0.5,random()-0.5).multiplyScalar(0.6);
+        const dir=new THREE.Vector3().copy(axis).multiplyScalar(0.7).add(jitter).normalize();
+        const speed=120+random()*240;
+        blastVel[i*3]=dir.x*speed;
+        blastVel[i*3+1]=(dir.y+0.25)*speed*0.6;
+        blastVel[i*3+2]=dir.z*speed;
+        blastPos[i*3]=origin.x;
+        blastPos[i*3+1]=origin.y;
+        blastPos[i*3+2]=origin.z;
+        const warm=0.65+random()*0.35;
+        blastCol[i*3]=1;
+        blastCol[i*3+1]=0.55*warm;
+        blastCol[i*3+2]=0.28*warm;
+      }
+      blastGeo.attributes.position.needsUpdate=true;
+      blastGeo.attributes.color.needsUpdate=true;
+      blastMat.opacity=1;
+      if(!scene.children.includes(blastPoints)){
+        scene.add(blastPoints);
+      }
+    }
+  </script>
+</body>
+</html>
