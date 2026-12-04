@@ -1,0 +1,482 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <title>Milky Way Field</title>
+  <style>
+    html,body{margin:0;overflow:hidden;background:#000;}
+    canvas{position:absolute;inset:0;display:block;}
+    .ui{
+      position:fixed;top:12px;left:12px;z-index:10;
+      background:rgba(10,12,20,0.65);backdrop-filter:blur(6px);
+      color:#9cc4ff;font:12px "Segoe UI",system-ui,sans-serif;
+      padding:8px 10px;border:1px solid rgba(120,160,255,0.3);border-radius:6px;
+    }
+    .ui label{display:flex;gap:8px;align-items:center;}
+    .ui input{width:140px;}
+  </style>
+  <script type="importmap">
+    {
+      "imports": {
+        "three": "https://unpkg.com/three@0.159.0/build/three.module.js",
+        "three/addons/": "https://unpkg.com/three@0.159.0/examples/jsm/"
+      }
+    }
+  </script>
+</head>
+<body>
+  <canvas id="view"></canvas>
+  <div class="ui">
+    <label>
+      speed
+      <input id="speed" type="range" min="0" max="3" step="0.01" value="1">
+      <span id="speedValue">1.00x</span>
+    </label>
+  </div>
+  <script type="module">
+    import * as THREE from 'three';
+    import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+
+    const canvas=document.getElementById('view');
+    const renderer=new THREE.WebGLRenderer({canvas,antialias:true});
+    renderer.setPixelRatio(devicePixelRatio);
+    const scene=new THREE.Scene();
+    const camera=new THREE.PerspectiveCamera(55,innerWidth/innerHeight,0.1,2000);
+    camera.position.set(0,90,260);
+    const controls=new OrbitControls(camera,renderer.domElement);
+    controls.enableDamping=true;controls.dampingFactor=0.04;
+    controls.autoRotate=true;
+    const baseAutoRotate=0.2;
+    controls.autoRotateSpeed=baseAutoRotate;
+
+    function resize(){
+      renderer.setSize(innerWidth,innerHeight);
+      camera.aspect=innerWidth/innerHeight;
+      camera.updateProjectionMatrix();
+    }
+    addEventListener('resize',resize);resize();
+
+    function makeSprite(size=64,colorStops=[['rgba(255,255,255,1)',0],['rgba(255,255,255,.1)',1]]){
+      const cn=document.createElement('canvas');cn.width=cn.height=size;
+      const ctx=cn.getContext('2d');
+      const g=ctx.createRadialGradient(size/2,size/2,0,size/2,size/2,size/2);
+      colorStops.forEach(([c,s])=>g.addColorStop(s,c));
+      ctx.fillStyle=g;ctx.fillRect(0,0,size,size);
+      const tex=new THREE.CanvasTexture(cn);tex.minFilter=THREE.LinearMipMapLinearFilter;tex.magFilter=THREE.LinearFilter;
+      return tex;
+    }
+
+    function createGalaxy({scale=1,colorShift=0}={}){
+      const clamp01=v=>Math.min(1,Math.max(0,v));
+      const group=new THREE.Group();
+
+      // Core bulge and bright dust
+      const coreGeo=new THREE.BufferGeometry();
+      const coreCount=8000;
+      const corePos=new Float32Array(coreCount*3);
+      const coreCol=new Float32Array(coreCount*3);
+      const coreRadius=34*scale;
+      for(let i=0;i<coreCount;i++){
+        const r=Math.pow(Math.random(),0.45)*coreRadius;
+        const a=Math.random()*Math.PI*2;
+        const z=(Math.random()-.5)*8*scale;
+        corePos[i*3]=Math.cos(a)*r;
+        corePos[i*3+1]=z;
+        corePos[i*3+2]=Math.sin(a)*r;
+        const t=Math.random();
+        const fade=1-Math.pow(Math.min(1,r/coreRadius),2.4);
+        const intensity=0.35+0.75*fade;
+        const bias=1+colorShift*0.25;
+        coreCol[i*3]=clamp01(intensity*bias);
+        coreCol[i*3+1]=clamp01(intensity*(0.9+0.1*t));
+        coreCol[i*3+2]=clamp01(intensity*(0.7+0.25*t - colorShift*0.2));
+      }
+      coreGeo.setAttribute('position',new THREE.BufferAttribute(corePos,3));
+      coreGeo.setAttribute('color',new THREE.BufferAttribute(coreCol,3));
+      const coreMat=new THREE.PointsMaterial({
+        size:2*scale,
+        map:makeSprite(64,[['rgba(255,255,255,1)',0],['rgba(255,255,255,0)',1]]),
+        transparent:true,depthWrite:false,vertexColors:true,blending:THREE.AdditiveBlending
+      });
+      const core=new THREE.Points(coreGeo,coreMat);
+      group.add(core);
+      const coreGlow=new THREE.Sprite(new THREE.SpriteMaterial({
+        map:makeSprite(512,[
+          ['rgba(255,255,255,1)',0],
+          ['rgba(255,230,200,0.45)',0.1],
+          ['rgba(80,120,200,0)',1]
+        ]),
+        transparent:true,depthWrite:false,blending:THREE.AdditiveBlending
+      }));
+      coreGlow.scale.set(260*scale,260*scale,1);
+      group.add(coreGlow);
+      const coreHotspot=new THREE.Sprite(new THREE.SpriteMaterial({
+        map:makeSprite(256,[
+          ['rgba(255,255,255,1)',0],
+          ['rgba(255,210,180,0.6)',0.18],
+          ['rgba(255,255,255,0)',1]
+        ]),
+        transparent:true,depthWrite:false,blending:THREE.AdditiveBlending
+      }));
+      coreHotspot.scale.set(42*scale,42*scale,1);
+      group.add(coreHotspot);
+
+      // Spiral arms
+      const armGeo=new THREE.BufferGeometry();
+      const armCount=26000;
+      const armPos=new Float32Array(armCount*3);
+      const armCol=new Float32Array(armCount*3);
+      const armMass=new Float32Array(armCount);
+      for(let i=0;i<armCount;i++){
+        const branch=i%4;
+        const r=Math.pow(Math.random(),0.52)*190*scale+8*scale;
+        const angle=r*0.03+branch*Math.PI/2+(Math.random()-.5)*0.8;
+        const spread=(14+Math.random()*32)*scale;
+        const x=Math.cos(angle)*r + (Math.random()-.5)*spread;
+        const z=Math.sin(angle)*r + (Math.random()-.5)*spread;
+        const fall=Math.min(1,r/(220*scale));
+        const thickness=(18*(1-0.75*fall)+6)*scale;
+        const y=(Math.random()-.5)*thickness;
+        armPos[i*3]=x;
+        armPos[i*3+1]=y;
+        armPos[i*3+2]=z;
+        const t=Math.random();
+        armMass[i]=0.7+Math.random()*1.4;
+        armCol[i*3]=clamp01(0.45+0.55*t + colorShift*0.4);
+        armCol[i*3+1]=clamp01(0.5+0.45*(1-t) + colorShift*0.15);
+        armCol[i*3+2]=clamp01(0.9+0.12*t - colorShift*0.5);
+      }
+      armGeo.setAttribute('position',new THREE.BufferAttribute(armPos,3));
+      armGeo.setAttribute('color',new THREE.BufferAttribute(armCol,3));
+      const armMat=new THREE.PointsMaterial({
+        size:2.3*scale,
+        map:makeSprite(64,[['rgba(255,255,255,0.95)',0],['rgba(255,255,255,0)',1]]),
+        transparent:true,vertexColors:true,depthWrite:false,blending:THREE.AdditiveBlending
+      });
+      const arms=new THREE.Points(armGeo,armMat);
+      group.add(arms);
+
+      // Dust / nebula sheet (billboard)
+      const nebulaGeo=new THREE.PlaneGeometry(520*scale,520*scale);
+      const nebulaMat=new THREE.MeshBasicMaterial({
+        map:makeSprite(512,[
+          ['rgba(40,70,140,0.24)',0],
+          ['rgba(60,90,180,0.18)',0.35],
+          ['rgba(20,30,60,0)',1]
+        ]),
+        transparent:true,depthWrite:false,blending:THREE.AdditiveBlending,side:THREE.DoubleSide
+      });
+      const nebulaMesh=new THREE.Mesh(nebulaGeo,nebulaMat);
+      nebulaMesh.rotation.x=-Math.PI/2;
+      group.add(nebulaMesh);
+      // extra haze layer
+      const hazeGeo=new THREE.PlaneGeometry(640*scale,640*scale);
+      const hazeMat=new THREE.MeshBasicMaterial({
+        map:makeSprite(512,[
+          ['rgba(10,20,40,0.15)',0],
+          ['rgba(20,30,60,0.1)',0.4],
+          ['rgba(10,10,20,0)',1]
+        ]),
+        transparent:true,depthWrite:false,blending:THREE.AdditiveBlending,side:THREE.DoubleSide
+      });
+      const haze=new THREE.Mesh(hazeGeo,hazeMat);
+      haze.rotation.x=-Math.PI/2;
+      haze.position.y=-0.5*scale;
+      group.add(haze);
+
+      group.userData.rotParts={arms,core,nebulaMesh};
+      group.userData.nebulaAngle=0;
+      group.userData.armHome=new Float32Array(armPos); // rest positions
+      group.userData.armPos=new Float32Array(armPos); // mutable positions
+      group.userData.armVel=new Float32Array(armPos.length); // per-point velocity
+      group.userData.armMass=armMass;
+      const proxyIndices=Int32Array.from({length:72},()=>Math.floor(Math.random()*armCount));
+      group.userData.proxyIndices=proxyIndices;
+      group.userData.proxyWorld=Array.from({length:proxyIndices.length},()=>new THREE.Vector3());
+      group.userData.proxyMass=new Float32Array(proxyIndices.length);
+      proxyIndices.forEach((idx,p)=>group.userData.proxyMass[p]=armMass[idx]);
+      return group;
+    }
+
+    const galaxyA=createGalaxy({scale:1,colorShift:0});
+    const galaxyB=createGalaxy({scale:1.3,colorShift:-0.05});
+    scene.add(galaxyA);
+    scene.add(galaxyB);
+
+    // Farfield stars
+    const farGeo=new THREE.BufferGeometry();
+    const farCount=6000;
+    const farPos=new Float32Array(farCount*3);
+    for(let i=0;i<farCount;i++){
+      const r=500+Math.random()*800;
+      const phi=Math.acos(2*Math.random()-1);
+      const theta=Math.random()*Math.PI*2;
+      farPos[i*3]=r*Math.sin(phi)*Math.cos(theta);
+      farPos[i*3+1]=r*Math.cos(phi);
+      farPos[i*3+2]=r*Math.sin(phi)*Math.sin(theta);
+    }
+    farGeo.setAttribute('position',new THREE.BufferAttribute(farPos,3));
+    const farMat=new THREE.PointsMaterial({size:2.2,map:makeSprite(32,[
+      ['rgba(255,255,255,1)',0],
+      ['rgba(200,220,255,0.6)',0.4],
+      ['rgba(255,255,255,0)',1]
+    ]),transparent:true,depthWrite:false,opacity:0.6,blending:THREE.AdditiveBlending});
+    const farStars=new THREE.Points(farGeo,farMat);
+    scene.add(farStars);
+
+    // Gentle color grading via fog
+    scene.fog=new THREE.FogExp2(0x02030a,0.0003);
+
+    // Simple two-body dynamics for galaxies
+    const baseMass=1.6e6;
+    const bodies=[
+      {group:galaxyA, mass:baseMass, pos:new THREE.Vector3(-160,0,-140), vel:new THREE.Vector3(12,0,7)},
+      {group:galaxyB, mass:baseMass*Math.pow(1.3,2), pos:new THREE.Vector3(260,0,180), vel:new THREE.Vector3(-11,0,-6)}
+    ];
+    bodies.forEach(b=>b.group.position.copy(b.pos));
+    const G=0.00006;
+    const softening=20; // Reduced for stronger gravity at close range
+    const softening2=softening*softening;
+    const starSoftening=10;
+    const starSoftening2=starSoftening*starSoftening;
+    const proxyGravityGain=14;
+    const mergeDistance=90;
+    let mergerTriggered=false;
+    const blastCount=4200;
+    const blastGeo=new THREE.BufferGeometry();
+    const blastPos=new Float32Array(blastCount*3);
+    const blastCol=new Float32Array(blastCount*3);
+    const blastVel=new Float32Array(blastCount*3);
+    blastGeo.setAttribute('position',new THREE.BufferAttribute(blastPos,3));
+    blastGeo.setAttribute('color',new THREE.BufferAttribute(blastCol,3));
+    const blastMat=new THREE.PointsMaterial({
+      size:10,
+      map:makeSprite(96,[['rgba(255,255,255,1)',0],['rgba(255,160,80,0)',1]]),
+      transparent:true,depthWrite:false,vertexColors:true,blending:THREE.AdditiveBlending,opacity:0
+    });
+    const blastPoints=new THREE.Points(blastGeo,blastMat);
+    const focus=new THREE.Vector3();
+    const tmpDir=new THREE.Vector3();
+    const tmpStar=new THREE.Vector3();
+    const tmpAxis=new THREE.Vector3();
+    const speedInput=document.getElementById('speed');
+    const speedValue=document.getElementById('speedValue');
+    let speedFactor=1;
+    speedValue.textContent=speedFactor.toFixed(2)+'x';
+    speedInput.addEventListener('input',()=>{
+      speedFactor=parseFloat(speedInput.value);
+      speedValue.textContent=speedFactor.toFixed(2)+'x';
+      controls.autoRotateSpeed=baseAutoRotate*speedFactor;
+    });
+    let last=0;
+
+    function animate(t){
+      const dt=((t-last)||16)/1000;
+      const dtScaled=dt*speedFactor;
+      last=t;
+
+      // internal spin of each galaxy
+      const spin=dtScaled*0.06;
+      [galaxyA,galaxyB].forEach((g,i)=>{
+        const rot=g.userData.rotParts;
+        const speed=1+0.08*i;
+        rot.arms.rotation.y+=spin*speed;
+        rot.core.rotation.y+=spin*1.4*speed;
+        g.userData.nebulaAngle+=dtScaled*0.05*speed;
+        rot.nebulaMesh.rotation.z=g.userData.nebulaAngle;
+      });
+
+      // gravity update between galaxy centers
+      for(let i=0;i<bodies.length;i++){
+        const bi=bodies[i];
+        tmpDir.set(0,0,0);
+        for(let j=0;j<bodies.length;j++){
+          if(i===j) continue;
+          const bj=bodies[j];
+          tmpStar.subVectors(bj.pos,bi.pos);
+          const distSq=Math.max(tmpStar.lengthSq(),softening2);
+          const dist=Math.sqrt(distSq);
+          const force=G*bj.mass/distSq*(1+Math.max(0,1-dist/420)*3);
+          tmpStar.normalize().multiplyScalar(force);
+          tmpDir.add(tmpStar);
+        }
+        bi.vel.addScaledVector(tmpDir,dtScaled);
+      }
+      
+      bodies.forEach(b=>{
+        b.pos.addScaledVector(b.vel,dtScaled);
+        b.group.position.copy(b.pos);
+      });
+
+      // update proxy world positions once per frame
+      bodies.forEach(b=>{
+        const idx=b.group.userData.proxyIndices;
+        const posArr=b.group.userData.armPos;
+        const proxies=b.group.userData.proxyWorld;
+        for(let p=0;p<idx.length;p++){
+          const off=idx[p]*3;
+          proxies[p].set(posArr[off]+b.pos.x,posArr[off+1]+b.pos.y,posArr[off+2]+b.pos.z);
+        }
+      });
+
+      // per-star gravity influenced by both galaxy cores and sampled star masses
+      for(let i=0;i<bodies.length;i++){
+        const self=bodies[i];
+        const arms=self.group.userData.rotParts.arms;
+        const attr=arms.geometry.attributes.position;
+        const posArr=self.group.userData.armPos;
+        const velArr=self.group.userData.armVel;
+        const home=self.group.userData.armHome;
+        const arr=attr.array;
+        for(let k=0;k<posArr.length;k+=3){
+          const x=posArr[k], y=posArr[k+1], z=posArr[k+2];
+          const worldX=x+self.pos.x;
+          const worldY=y+self.pos.y;
+          const worldZ=z+self.pos.z;
+          let ax=0, ay=0, az=0;
+          // influence from galaxy centers
+          for(let j=0;j<bodies.length;j++){
+            const b=bodies[j];
+            const dx=b.pos.x-worldX;
+            const dy=b.pos.y-worldY;
+            const dz=b.pos.z-worldZ;
+            const distSq=dx*dx+dy*dy+dz*dz+softening2;
+            const invDist=1/Math.sqrt(distSq);
+            const closeness=Math.max(0,1-Math.sqrt(distSq)/420);
+            const accScale=G*b.mass*invDist*invDist*(1+closeness*2.6);
+            ax+=dx*invDist*accScale;
+            ay+=dy*invDist*accScale;
+            az+=dz*invDist*accScale;
+          }
+          // influence from sampled masses of the opposite galaxy
+          for(let j=0;j<bodies.length;j++){
+            if(j===i) continue;
+            const proxies=bodies[j].group.userData.proxyWorld;
+            const proxyMass=bodies[j].group.userData.proxyMass;
+            for(let p=0;p<proxies.length;p++){
+              const px=proxies[p].x-worldX;
+              const py=proxies[p].y-worldY;
+              const pz=proxies[p].z-worldZ;
+              const distSq=px*px+py*py+pz*pz+starSoftening2;
+              const invDist=1/Math.sqrt(distSq);
+              const accScale=G*proxyMass[p]*invDist*invDist*proxyGravityGain;
+              ax+=px*invDist*accScale;
+              ay+=py*invDist*accScale;
+              az+=pz*invDist*accScale;
+            }
+          }
+          // spring back toward original disk to keep spiral structure readable
+          const spring=0.035;
+          ax+=(home[k]-x)*spring;
+          ay+=(home[k+1]-y)*spring*0.6;
+          az+=(home[k+2]-z)*spring;
+          // integrate
+          velArr[k]+=ax*dtScaled;
+          velArr[k+1]+=ay*dtScaled;
+          velArr[k+2]+=az*dtScaled;
+          const starDamp=0.992;
+          velArr[k]*=starDamp;
+          velArr[k+1]*=starDamp;
+          velArr[k+2]*=starDamp;
+          posArr[k]+=velArr[k]*dtScaled;
+          posArr[k+1]+=velArr[k+1]*dtScaled;
+          posArr[k+2]+=velArr[k+2]*dtScaled;
+          arr[k]=posArr[k];
+          arr[k+1]=posArr[k+1];
+          arr[k+2]=posArr[k+2];
+        }
+        attr.needsUpdate=true;
+      }
+
+      // trigger energetic merger when cores meet
+      const coreDistance=bodies[0].pos.distanceTo(bodies[1].pos);
+      if(!mergerTriggered && coreDistance<mergeDistance){
+        mergerTriggered=true;
+        igniteMerger();
+      }
+
+      // keep the camera orbit centered between galaxies
+      if(bodies.length){
+        focus.set(0,0,0);
+        bodies.forEach(b=>focus.add(b.pos));
+        focus.multiplyScalar(1/bodies.length);
+        controls.target.lerp(focus,Math.min(0.02*speedFactor,1));
+      }
+
+      // animate blast particles from the collision
+      if(blastMat.opacity>0.001){
+        for(let i=0;i<blastCount;i++){
+          const vx=blastVel[i*3]*=0.985;
+          const vy=blastVel[i*3+1]=blastVel[i*3+1]*0.985 - dtScaled*6;
+          const vz=blastVel[i*3+2]*=0.985;
+          blastPos[i*3]+=vx*dtScaled;
+          blastPos[i*3+1]+=vy*dtScaled;
+          blastPos[i*3+2]+=vz*dtScaled;
+        }
+        blastGeo.attributes.position.needsUpdate=true;
+        blastMat.opacity=Math.max(0,blastMat.opacity-dtScaled*0.22);
+        if(blastMat.opacity<=0){
+          scene.remove(blastPoints);
+        }
+      }
+
+      controls.update();
+      renderer.render(scene,camera);
+      requestAnimationFrame(animate);
+    }
+    requestAnimationFrame(animate);
+
+    function igniteMerger(){
+      // kick centers apart and flare out the arms
+      const dir=new THREE.Vector3().subVectors(bodies[1].pos,bodies[0].pos).normalize();
+      const impactSpeed=48;
+      bodies[0].vel.copy(dir).multiplyScalar(impactSpeed);
+      bodies[1].vel.copy(dir).multiplyScalar(-impactSpeed);
+      [0,1].forEach(i=>{
+        const b=bodies[i];
+        const posArr=b.group.userData.armPos;
+        const velArr=b.group.userData.armVel;
+        const nebula=b.group.userData.rotParts.nebulaMesh;
+        for(let k=0;k<posArr.length;k+=3){
+          const px=posArr[k];
+          const pz=posArr[k+2];
+          const mag=Math.hypot(px,pz)+1e-5;
+          const push=(1.2+Math.random()*0.8);
+          velArr[k]+= (px/mag)*push;
+          velArr[k+1]+= (Math.random()-0.5)*1.2;
+          velArr[k+2]+= (pz/mag)*push;
+        }
+        nebula.material.opacity=Math.min(1,nebula.material.opacity??1);
+        nebula.scale.setScalar(1.2);
+      });
+      const mid=new THREE.Vector3().addVectors(bodies[0].pos,bodies[1].pos).multiplyScalar(0.5);
+      tmpAxis.subVectors(bodies[1].pos,bodies[0].pos).normalize();
+      primeBlast(mid,tmpAxis);
+    }
+
+    function primeBlast(origin,axis){
+      for(let i=0;i<blastCount;i++){
+        const jitter=new THREE.Vector3(Math.random()-0.5,Math.random()-0.5,Math.random()-0.5).multiplyScalar(0.6);
+        const dir=new THREE.Vector3().copy(axis).multiplyScalar(0.7).add(jitter).normalize();
+        const speed=120+Math.random()*240;
+        blastVel[i*3]=dir.x*speed;
+        blastVel[i*3+1]=(dir.y+0.25)*speed*0.6;
+        blastVel[i*3+2]=dir.z*speed;
+        blastPos[i*3]=origin.x;
+        blastPos[i*3+1]=origin.y;
+        blastPos[i*3+2]=origin.z;
+        const warm=0.65+Math.random()*0.35;
+        blastCol[i*3]=1;
+        blastCol[i*3+1]=0.55*warm;
+        blastCol[i*3+2]=0.28*warm;
+      }
+      blastGeo.attributes.position.needsUpdate=true;
+      blastGeo.attributes.color.needsUpdate=true;
+      blastMat.opacity=1;
+      if(!scene.children.includes(blastPoints)){
+        scene.add(blastPoints);
+      }
+    }
+  </script>
+</body>
+</html>
